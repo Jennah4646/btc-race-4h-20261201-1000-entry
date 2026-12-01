@@ -17,19 +17,24 @@
 // State machine (phase = seq % 240, seq = tradeable batch index, 0-based):
 // - phase 0-9:   buy $100 EVERY bar while cash >= $100 (10 buys, $1,000 long).
 // - phase 10-179: HOLD, no orders.
-// - phase 180-229: sell $100 when (phase-180) % 5 == 0 AND r30 <= +50bps
+// - phase 180-224: sell $100 when (phase-180) % 5 == 0 AND r30 <= +50bps
 //   (r30 = 30-bar return in bps; before 30 bars of history r30 is None and
 //   the sell is allowed). Sells are min(position, $105 worth at latest close),
 //   so every sell is >= $100 unless it empties the position.
-// - phase 230-239: sell $100 EVERY bar while qty > 0 (catch-up: guarantees
+// - phase 225-239: sell $100 EVERY bar while qty > 0 (catch-up: guarantees
 //   the 10 sells complete inside the window even if every ramp sell paused).
+//   Catch-up starts at 225, not 230: a sell placed on the last bar may not
+//   fill before the window ends, so the 15-bar catch-up leaves >= 5 bars of
+//   slack — the >= 20 trades guardrail cannot fail on a last-bar fill.
 // - No flatten guard, no other signals. Max 1 order per reply, max slippage
 //   100bps. Fully deterministic: no clock, no randomness, no env, no network.
 //
 // Python mirror: ../btc-race-4h-20261201-1000/work/ramp2.py (Q1).
-// Mirror numbers on the new dev window: PnL +$30.13, 118 trades,
-// blocks [20,20,18,20,20,20], maxDD 1.63%, stress (slip 2x + fee 1.5x) +$25.12.
+// Mirror numbers on the new dev window: PnL +$30.53, 120 trades,
+// blocks [20,20,20,20,20,20], maxDD 2.42%, stress (slip 2x + fee 1.5x) +$25.20.
 // Race proxy (first 240 bars, cold start): +$2.12, 20 trades.
+// (v1: catch-up from 230, PnL +$30.13, 118 trades, blocks [20,20,18,20,20,20];
+//  moving catch-up to 225 fixed the two 18-trade blocks at +$0.40.)
 
 import { runBars, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
@@ -90,7 +95,7 @@ await runBars({
     const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
     if (qty === 0n) return [];
 
-    if (ph < 230) {
+    if (ph < 225) {
       if ((ph - 180) % 5 !== 0) return [];
       // Pause the ramp sell while the last 30 bars rose more than +50bps.
       // Exact integer comparison: r30 > 50bps <=> (c - c30) * 10000 > 50 * c30.
@@ -100,7 +105,7 @@ await runBars({
         if ((c - c30) * 10000n > 50n * c30) return [];
       }
     }
-    // phase 180-229 (on a sell slot) and 230-239 (every bar): sell $105 worth.
+    // phase 180-224 (on a sell slot) and 225-239 (every bar): sell $105 worth.
     const q = sellQty(state);
     if (q === null || q === 0n) return [];
     const order: SellInput = {
